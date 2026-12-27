@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: 'Direct URL to DECRYPTED Free Fire IPA (để trống = tự lấy .ipa từ Release mới nhất)'
+        description: 'Direct URL to DECRYPTED Free Fire IPA (de trong = tu lay .ipa tu Release moi nhat)'
         required: false
         default: ''
         type: string
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -28,23 +28,24 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Install Linux toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make git unzip zip curl clang lld ldid
+          which ldid clang make
+
       - name: Install LIEF
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install lief
           python3 -c "import lief; print('LIEF', lief.__version__)"
 
-      - name: Install ldid
-        run: |
-          brew install ldid || brew install ldid-procursus || true
-          which ldid || true
-
       - name: Cache Theos
         id: cache-theos
         uses: actions/cache@v4
         with:
           path: ~/theos
-          key: theos-v4-${{ runner.os }}
+          key: theos-linux-v5-${{ runner.os }}
 
       - name: Install Theos + SDKs
         if: steps.cache-theos.outputs.cache-hit != 'true'
@@ -138,7 +139,7 @@ jobs:
           if url:
               print("[ok] IPA URL:", url)
           else:
-              print("[warn] Không có IPA trong Releases hoặc ipa_url -> chỉ build dylib.")
+              print("[warn] Khong co IPA trong Releases hoac ipa_url -> chi build dylib.")
           PY
 
       - name: Download IPA

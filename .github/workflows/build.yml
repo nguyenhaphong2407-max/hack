@@ -173,6 +173,3 @@ jobs:
           name: FreeFire_mod_ipa
           path: FreeFire_mod.ipa
           retention-days: 7
-          name: FreeFire_mod_ipa
-          path: FreeFire_mod.ipa
-          retention-days: 7

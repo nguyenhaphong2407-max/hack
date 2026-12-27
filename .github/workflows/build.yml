@@ -4,16 +4,50 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: 'Direct URL to DECRYPTED Free Fire IPA'
-        required: true
+        description: 'Direct URL to DECRYPTED Free Fire IPA (để trống nếu IPA nằm trong Release)'
+        required: false
+        default: ''
         type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  actions: write
 
 jobs:
   build:
     runs-on: macos-latest
     timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve IPA URL
+        id: resolve
+        shell: bash
+        run: |
+          URL="${{ inputs.ipa_url }}"
+          if [ -z "$URL" ] && [ "${{ github.event_name }}" = "release" ]; then
+            URL=$(python3 - <<'PY'
+import json, os
+assets = json.loads(os.environ.get('RELEASE_ASSETS', '[]'))
+for a in assets:
+    if a.get('name', '').lower().endswith('.ipa'):
+        print(a.get('browser_download_url', ''))
+        break
+PY
+            )
+          fi
+          if [ -z "$URL" ]; then
+            echo "::error::Không có URL IPA. Hãy nhập ipa_url hoặc publish Release có file .ipa."
+            exit 1
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "[ok] IPA URL: $URL"
+        env:
+          RELEASE_ASSETS: ${{ toJson(github.event.release.assets) }}
 
       - name: Install ldid
         run: brew install ldid
@@ -23,34 +57,55 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/theos
-          key: theos-v1
+          key: theos-v2-${{ runner.os }}
 
       - name: Install Theos
         if: steps.cache-theos.outputs.cache-hit != 'true'
         run: git clone --recursive --depth 1 https://github.com/theos/theos.git ~/theos
 
       - name: Install LIEF
-        run: pip3 install --user lief
+        run: |
+          python3 -m pip install --user lief
+          python3 -c "import lief; print('LIEF', lief.__version__)"
 
       - name: Build tweak
         working-directory: ff_tweak
+        shell: bash
         run: |
-          export THEOS=$HOME/theos
-          export PATH=$THEOS/bin:$PATH
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:$PATH"
           make package
 
       - name: Locate dylib
+        shell: bash
         run: |
           DY=$(find ff_tweak -name 'FFNheTam.dylib' -type f | head -1)
-          [ -n "$DY" ] || { echo "dylib not built"; exit 1; }
+          if [ -z "$DY" ]; then
+            echo "::error::Không tìm thấy FFNheTam.dylib sau khi build."
+            find ff_tweak -maxdepth 3 -type f
+            exit 1
+          fi
           cp "$DY" ./FFNheTam.dylib
           ls -la FFNheTam.dylib
 
       - name: Download IPA
-        run: curl -L --fail -o FreeFire.ipa "${{ inputs.ipa_url }}"
+        shell: bash
+        run: |
+          curl -L --fail --retry 3 -o FreeFire.ipa "${{ steps.resolve.outputs.url }}"
+          ls -la FreeFire.ipa
+          file FreeFire.ipa
 
-      - name: Inject
-        run: bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
+      - name: Inject dylib + sign
+        shell: bash
+        run: |
+          chmod +x ff_tweak/inject_ipa.sh
+          bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
+
+      - name: Verify
+        shell: bash
+        run: |
+          ls -la FreeFire_mod.ipa
+          unzip -l FreeFire_mod.ipa | grep -E "FFNheTam|FreeFire\.app/FreeFire" || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

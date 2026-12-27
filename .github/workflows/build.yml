@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: 'Direct URL to DECRYPTED Free Fire IPA (để trống = tự lấy .ipa từ Release mới nhất)'
+        description: 'Direct URL to DECRYPTED Free Fire IPA (để trống = tự tìm .ipa trong Releases, không có thì chỉ build dylib)'
         required: false
         default: ''
         type: string
@@ -33,6 +33,152 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install lief
           python3 -c "import lief; print('LIEF', lief.__version__)"
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Cache Theos
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-v4-${{ runner.os }}
+
+      - name: Install Theos + SDKs
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git ~/theos
+          if [ ! -d ~/theos/sdks ] || [ -z "$(ls -A ~/theos/sdks 2>/dev/null)" ]; then
+            git clone --depth 1 https://github.com/theos/sdks.git ~/theos/sdks || true
+          fi
+          ls ~/theos/sdks | tail -n 5 || true
+
+      - name: Build tweak
+        working-directory: ff_tweak
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:$PATH"
+          ls -la
+          make package
+
+      - name: Locate dylib
+        run: |
+          DY=$(find ff_tweak -name 'FFNheTam.dylib' -type f | head -1)
+          if [ -z "$DY" ]; then
+            echo "ERROR: FFNheTam.dylib not found"
+            find ff_tweak -maxdepth 4 -type f
+            exit 1
+          fi
+          cp "$DY" ./FFNheTam.dylib
+          ls -la FFNheTam.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFNheTam_dylib
+          path: FFNheTam.dylib
+          retention-days: 7
+
+      - name: Resolve IPA URL (optional)
+        id: resolve
+        env:
+          TOKEN: ${{ github.token }}
+          INPUT_URL: ${{ inputs.ipa_url }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_ASSETS: ${{ toJson(github.event.release.assets) }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          url = (os.environ.get("INPUT_URL") or "").strip()
+          raw_assets = os.environ.get("RELEASE_ASSETS", "")
+          assets = []
+          if raw_assets and raw_assets != "null":
+              try:
+                  assets = json.loads(raw_assets) or []
+              except Exception:
+                  assets = []
+
+          if not url and os.environ.get("EVENT_NAME") == "release":
+              for a in assets:
+                  if a.get("name", "").lower().endswith(".ipa"):
+                      url = a.get("browser_download_url", "")
+                      break
+
+          if not url:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{os.environ['REPO']}/releases",
+                  headers={
+                      "Authorization": f"Bearer {os.environ['TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "gh-actions",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      releases = json.loads(r.read().decode())
+                  for rel in releases:
+                      for a in rel.get("assets", []):
+                          if a.get("name", "").lower().endswith(".ipa"):
+                              url = a.get("browser_download_url", "")
+                              break
+                      if url:
+                          break
+              except Exception as e:
+                  print("GitHub API error:", e)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"url={url}\n")
+          if url:
+              print("[ok] Tìm thấy IPA:", url)
+          else:
+              print("[warn] Không có IPA trong Releases hoặc ipa_url -> chỉ build dylib, bỏ qua bước inject.")
+          PY
+
+      - name: Download IPA (if available)
+        if: steps.resolve.outputs.url != ''
+        run: |
+          curl -L --fail --retry 3 -o FreeFire.ipa "${{ steps.resolve.outputs.url }}"
+          ls -la FreeFire.ipa
+          file FreeFire.ipa
+
+      - name: Inject dylib + sign (if IPA available)
+        if: steps.resolve.outputs.url != ''
+        run: |
+          chmod +x ff_tweak/inject_ipa.sh
+          bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
+
+      - name: Verify IPA
+        if: steps.resolve.outputs.url != ''
+        run: |
+          ls -la FreeFire_mod.ipa
+          unzip -l FreeFire_mod.ipa | grep -E "FFNheTam|FreeFire\.app/FreeFire" || true
+
+      - name: Upload IPA artifact (if built)
+        if: steps.resolve.outputs.url != ''
+        uses: actions/upload-artifact@v4
+        with:
+              - name: Locate dylib
+        run: |
+          DY=$(find ff_tweak -name 'FFNheTam.dylib' -type f | head -1)
+          if [ -z "$DY" ]; then
+            DY=$(find ff_tweak -name '*.dylib' -type f | head -1)
+          fi
+          if [ -z "$DY" ]; then
+            echo "ERROR: FFNheTam.dylib not found"
+            find ff_tweak -maxdepth 4 -type f
+            exit 1
+          fi
+          cp "$DY" ./FFNheTam.dylib
+          ls -la FFNheTam.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFNheTam_dylib
+          path: FFNheTam.dylib
+          retention-days: 7
 
       - name: Resolve IPA URL
         id: resolve
@@ -83,71 +229,40 @@ jobs:
               except Exception as e:
                   print("GitHub API error:", e)
 
-          if not url:
-              raise SystemExit("ERROR: Không tìm thấy file .ipa. Hãy upload IPA vào Releases hoặc nhập ipa_url.")
-
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"url={url}\n")
-          print("IPA URL:", url)
+          if url:
+              print("[ok] IPA URL:", url)
+          else:
+              print("[warn] Không có IPA trong Releases hoặc ipa_url -> chỉ build dylib.")
           PY
 
-      - name: Install ldid
-        run: brew install ldid
-
-      - name: Cache Theos
-        id: cache-theos
-        uses: actions/cache@v4
-        with:
-          path: ~/theos
-          key: theos-v3-${{ runner.os }}
-
-      - name: Install Theos + SDKs
-        if: steps.cache-theos.outputs.cache-hit != 'true'
-        run: |
-          git clone --recursive --depth 1 https://github.com/theos/theos.git ~/theos
-          if [ ! -d ~/theos/sdks ] || [ -z "$(ls -A ~/theos/sdks 2>/dev/null)" ]; then
-            git clone --depth 1 https://github.com/theos/sdks.git ~/theos/sdks || true
-          fi
-          ls ~/theos/sdks | tail -n 5 || true
-
-      - name: Build tweak
-        working-directory: ff_tweak
-        run: |
-          export THEOS="$HOME/theos"
-          export PATH="$THEOS/bin:$PATH"
-          ls -la
-          make package
-
-      - name: Locate dylib
-        run: |
-          DY=$(find ff_tweak -name 'FFNheTam.dylib' -type f | head -1)
-          if [ -z "$DY" ]; then
-            echo "ERROR: FFNheTam.dylib not found"
-            find ff_tweak -maxdepth 4 -type f
-            exit 1
-          fi
-          cp "$DY" ./FFNheTam.dylib
-          ls -la FFNheTam.dylib
-
       - name: Download IPA
+        if: steps.resolve.outputs.url != ''
         run: |
           curl -L --fail --retry 3 -o FreeFire.ipa "${{ steps.resolve.outputs.url }}"
           ls -la FreeFire.ipa
           file FreeFire.ipa
 
       - name: Inject dylib + sign
+        if: steps.resolve.outputs.url != ''
         run: |
           chmod +x ff_tweak/inject_ipa.sh
           bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
 
-      - name: Verify
+      - name: Verify IPA
+        if: steps.resolve.outputs.url != ''
         run: |
           ls -la FreeFire_mod.ipa
           unzip -l FreeFire_mod.ipa | grep -E "FFNheTam|FreeFire\.app/FreeFire" || true
 
-      - name: Upload artifact
+      - name: Upload IPA artifact
+        if: steps.resolve.outputs.url != ''
         uses: actions/upload-artifact@v4
         with:
+          name: FreeFire_mod_ipa
+          path: FreeFire_mod.ipa
+          retention-days: 7
           name: FreeFire_nhetam_ipa
           path: FreeFire_mod.ipa
           retention-days: 7

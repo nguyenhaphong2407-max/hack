@@ -1,5 +1,5 @@
-# language: Makefile (Theos), file: Makefile
-TARGET := iphone:clang:latest:15.0
+# language: Makefile (Theos)
+TARGET := iphone:clang:latest:latest
 ARCHS := arm64
 INSTALL_TARGET_PROCESSES := FreeFire
 

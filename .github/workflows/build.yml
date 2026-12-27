@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: 'Direct URL to DECRYPTED Free Fire IPA (để trống nếu IPA nằm trong Release)'
+        description: 'Direct URL to DECRYPTED Free Fire IPA (để trống = tự lấy .ipa từ Release mới nhất)'
         required: false
         default: ''
         type: string
@@ -19,35 +19,77 @@ jobs:
   build:
     runs-on: macos-latest
     timeout-minutes: 45
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install LIEF
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install lief
+          python3 -c "import lief; print('LIEF', lief.__version__)"
+
       - name: Resolve IPA URL
         id: resolve
-        shell: bash
-        run: |
-          URL="${{ inputs.ipa_url }}"
-          if [ -z "$URL" ] && [ "${{ github.event_name }}" = "release" ]; then
-            URL=$(python3 - <<'PY'
-import json, os
-assets = json.loads(os.environ.get('RELEASE_ASSETS', '[]'))
-for a in assets:
-    if a.get('name', '').lower().endswith('.ipa'):
-        print(a.get('browser_download_url', ''))
-        break
-PY
-            )
-          fi
-          if [ -z "$URL" ]; then
-            echo "::error::Không có URL IPA. Hãy nhập ipa_url hoặc publish Release có file .ipa."
-            exit 1
-          fi
-          echo "url=$URL" >> "$GITHUB_OUTPUT"
-          echo "[ok] IPA URL: $URL"
         env:
+          TOKEN: ${{ github.token }}
+          INPUT_URL: ${{ inputs.ipa_url }}
+          EVENT_NAME: ${{ github.event_name }}
           RELEASE_ASSETS: ${{ toJson(github.event.release.assets) }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          url = (os.environ.get("INPUT_URL") or "").strip()
+          raw_assets = os.environ.get("RELEASE_ASSETS", "")
+          assets = []
+          if raw_assets and raw_assets != "null":
+              try:
+                  assets = json.loads(raw_assets) or []
+              except Exception:
+                  assets = []
+
+          if not url and os.environ.get("EVENT_NAME") == "release":
+              for a in assets:
+                  if a.get("name", "").lower().endswith(".ipa"):
+                      url = a.get("browser_download_url", "")
+                      break
+
+          if not url:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{os.environ['REPO']}/releases",
+                  headers={
+                      "Authorization": f"Bearer {os.environ['TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "gh-actions",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      releases = json.loads(r.read().decode())
+                  for rel in releases:
+                      for a in rel.get("assets", []):
+                          if a.get("name", "").lower().endswith(".ipa"):
+                              url = a.get("browser_download_url", "")
+                              break
+                      if url:
+                          break
+              except Exception as e:
+                  print("GitHub API error:", e)
+
+          if not url:
+              raise SystemExit("ERROR: Không tìm thấy file .ipa. Hãy upload IPA vào Releases hoặc nhập ipa_url.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"url={url}\n")
+          print("IPA URL:", url)
+          PY
 
       - name: Install ldid
         run: brew install ldid
@@ -57,52 +99,48 @@ PY
         uses: actions/cache@v4
         with:
           path: ~/theos
-          key: theos-v2-${{ runner.os }}
+          key: theos-v3-${{ runner.os }}
 
-      - name: Install Theos
+      - name: Install Theos + SDKs
         if: steps.cache-theos.outputs.cache-hit != 'true'
-        run: git clone --recursive --depth 1 https://github.com/theos/theos.git ~/theos
-
-      - name: Install LIEF
         run: |
-          python3 -m pip install --user lief
-          python3 -c "import lief; print('LIEF', lief.__version__)"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git ~/theos
+          if [ ! -d ~/theos/sdks ] || [ -z "$(ls -A ~/theos/sdks 2>/dev/null)" ]; then
+            git clone --depth 1 https://github.com/theos/sdks.git ~/theos/sdks || true
+          fi
+          ls ~/theos/sdks | tail -n 5 || true
 
       - name: Build tweak
         working-directory: ff_tweak
-        shell: bash
         run: |
           export THEOS="$HOME/theos"
           export PATH="$THEOS/bin:$PATH"
+          ls -la
           make package
 
       - name: Locate dylib
-        shell: bash
         run: |
           DY=$(find ff_tweak -name 'FFNheTam.dylib' -type f | head -1)
           if [ -z "$DY" ]; then
-            echo "::error::Không tìm thấy FFNheTam.dylib sau khi build."
-            find ff_tweak -maxdepth 3 -type f
+            echo "ERROR: FFNheTam.dylib not found"
+            find ff_tweak -maxdepth 4 -type f
             exit 1
           fi
           cp "$DY" ./FFNheTam.dylib
           ls -la FFNheTam.dylib
 
       - name: Download IPA
-        shell: bash
         run: |
           curl -L --fail --retry 3 -o FreeFire.ipa "${{ steps.resolve.outputs.url }}"
           ls -la FreeFire.ipa
           file FreeFire.ipa
 
       - name: Inject dylib + sign
-        shell: bash
         run: |
           chmod +x ff_tweak/inject_ipa.sh
           bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
 
       - name: Verify
-        shell: bash
         run: |
           ls -la FreeFire_mod.ipa
           unzip -l FreeFire_mod.ipa | grep -E "FFNheTam|FreeFire\.app/FreeFire" || true

@@ -17,75 +17,31 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Install Theos (Linux toolchain + SDKs)
+        uses: Randomblock1/theos-action@v1
         with:
-          python-version: '3.11'
+          theos-dir: ${{ github.workspace }}/theos
 
-      - name: Install dependencies
+      - name: Expose Theos toolchain
         run: |
-          set -x
-          sudo apt-get update
-          sudo apt-get install -y build-essential make git unzip zip curl clang lld llvm libplist-dev libssl-dev pkg-config zlib1g-dev jq
-          if ! command -v ld64.lld >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v ld.lld)" /usr/local/bin/ld64.lld
-          fi
-          python3 -m pip install --upgrade pip
-          python3 -m pip install lief
-          python3 -c "import lief; print('LIEF', lief.__version__)"
-          which clang lld ld64.lld || true
-
-      - name: Install ldid
-        run: |
-          set -x
-          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
-          if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
-            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-            brew install ldid || true
-          fi
-          if ! command -v ldid >/dev/null 2>&1; then
-            curl -fsSL -o /tmp/ldid.zip "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64.zip" || true
-            if [ -s /tmp/ldid.zip ]; then
-              unzip -o /tmp/ldid.zip -d /usr/local/bin || true
-              sudo chmod +x /usr/local/bin/ldid || true
-            fi
-          fi
-          if ! command -v ldid >/dev/null 2>&1; then
-            git clone --depth 1 --recursive https://github.com/ProcursusTeam/ldid.git /tmp/ldid_src
-            make -C /tmp/ldid_src -j"$(nproc)" CXXFLAGS="-Wno-error" || true
-            sudo find /tmp/ldid_src -name ldid -type f -exec cp {} /usr/local/bin/ldid \;
-            sudo chmod +x /usr/local/bin/ldid || true
-          fi
-          ldid -h 2>&1 | head -n 3 || true
-
-      - name: Install Theos
-        run: |
-          set -x
-          rm -rf "$HOME/theos"
-          git clone --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
-          mkdir -p "$HOME/theos/sdks"
-          if [ -z "$(ls -A "$HOME/theos/sdks" 2>/dev/null)" ]; then
-            git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks" || true
-          fi
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-          echo "$HOME/theos/bin" >> "$GITHUB_PATH"
-          echo "/usr/local/bin" >> "$GITHUB_PATH"
-          ls -la "$HOME/theos/sdks" | tail -n 10 || true
+          echo "${{ github.workspace }}/theos/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
+          echo "THEOS=${{ github.workspace }}/theos" >> "$GITHUB_ENV"
+          ls -la "${{ github.workspace }}/theos/toolchain/linux/iphone/bin" | head -n 20 || true
+          which ldid || true
+          which clang || true
 
       - name: Build tweak
         working-directory: ff_tweak
         run: |
-          set -x
-          export THEOS="$HOME/theos"
-          export PATH="/usr/local/bin:$HOME/theos/bin:$PATH"
-          which clang ldid ld64.lld || true
-          make package 2>&1 | tee build.log
+          export THEOS="${THEOS:-$GITHUB_WORKSPACE/theos}"
+          make package
 
       - name: Locate dylib
         run: |
@@ -96,7 +52,6 @@ jobs:
           if [ -z "$DY" ]; then
             echo "ERROR: FFNheTam.dylib not found"
             find ff_tweak -maxdepth 4 -type f
-            tail -n 80 ff_tweak/build.log || true
             exit 1
           fi
           cp "$DY" ./FFNheTam.dylib
@@ -124,21 +79,35 @@ jobs:
             echo "[warn] Khong co IPA trong Releases hoac ipa_url -> chi build dylib."
           fi
 
-      - name: Download IPA
+      - name: Setup Python + LIEF
+        if: steps.resolve.outputs.url != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install LIEF
         if: steps.resolve.outputs.url != ''
         run: |
-          URL="${{ steps.resolve.outputs.url }}"
-          if [[ "$URL" == https://github.com/* ]]; then
-            curl -L --fail --retry 3 -H "Authorization: Bearer ${{ github.token }}" -o FreeFire.ipa "$URL"
+          python3 -m pip install --upgrade pip
+          python3 -m pip install lief
+
+      - name: Download IPA
+        if: steps.resolve.outputs.url != ''
+        env:
+          IPA_URL: ${{ steps.resolve.outputs.url }}
+        run: |
+          if [[ "$IPA_URL" == https://github.com/* ]]; then
+            curl -L --fail --retry 3 -H "Authorization: Bearer ${{ github.token }}" -o FreeFire.ipa "$IPA_URL"
           else
-            curl -L --fail --retry 3 -o FreeFire.ipa "$URL"
+            curl -L --fail --retry 3 -o FreeFire.ipa "$IPA_URL"
           fi
           ls -la FreeFire.ipa
+          file FreeFire.ipa
 
       - name: Inject dylib + sign
         if: steps.resolve.outputs.url != ''
         run: |
-          export PATH="/usr/local/bin:$HOME/theos/bin:$PATH"
+          export PATH="$GITHUB_WORKSPACE/theos/toolchain/linux/iphone/bin:$PATH"
           bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
 
       - name: Verify IPA

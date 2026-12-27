@@ -28,11 +28,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Linux toolchain
+      - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y make git unzip zip curl clang lld ldid
-          which ldid clang make
+          sudo apt-get install -y \
+            make git unzip zip curl \
+            clang lld llvm \
+            libplist-dev libssl-dev pkg-config \
+            libtapi-dev zlib1g-dev
 
       - name: Install LIEF
         run: |
@@ -40,12 +43,44 @@ jobs:
           python3 -m pip install lief
           python3 -c "import lief; print('LIEF', lief.__version__)"
 
+      - name: Install ldid
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          LDID_URL=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/ProcursusTeam/ldid/releases/latest" | \
+            python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    for a in d.get('assets', []):
+        n = a['name'].lower()
+        if 'linux' in n and ('x86_64' in n or 'amd64' in n) and 'arm' not in n:
+            print(a['browser_download_url'])
+            break
+except Exception:
+    pass
+")
+          if [ -n "$LDID_URL" ]; then
+            echo "Downloading prebuilt ldid: $LDID_URL"
+            curl -fsSL -o "$HOME/.local/bin/ldid" "$LDID_URL" && \
+              chmod +x "$HOME/.local/bin/ldid"
+          fi
+          if [ ! -x "$HOME/.local/bin/ldid" ]; then
+            echo "Falling back to building ldid from source"
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            (cd /tmp/ldid && make -j"$(nproc)")
+            cp /tmp/ldid/ldid "$HOME/.local/bin/ldid"
+            chmod +x "$HOME/.local/bin/ldid"
+          fi
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          "$HOME/.local/bin/ldid" 2>&1 | head -n 3 || true
+
       - name: Cache Theos
         id: cache-theos
         uses: actions/cache@v4
         with:
           path: ~/theos
-          key: theos-linux-v5-${{ runner.os }}
+          key: theos-linux-v8-${{ runner.os }}
 
       - name: Install Theos + SDKs
         if: steps.cache-theos.outputs.cache-hit != 'true'
@@ -56,12 +91,18 @@ jobs:
           fi
           ls ~/theos/sdks | tail -n 5 || true
 
+      - name: Set Theos env
+        run: |
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          echo "$HOME/theos/bin" >> $GITHUB_PATH
+
       - name: Build tweak
         working-directory: ff_tweak
         run: |
-          export THEOS="$HOME/theos"
+          export THEOS="${THEOS:-$HOME/theos}"
           export PATH="$THEOS/bin:$PATH"
-          ls -la
+          echo "THEOS=$THEOS"
+          which clang ldid ld64.lld || true
           make package
 
       - name: Locate dylib

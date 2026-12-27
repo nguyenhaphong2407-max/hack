@@ -30,28 +30,43 @@ jobs:
 
       - name: Install dependencies
         run: |
+          set -x
           sudo apt-get update
-          sudo apt-get install -y build-essential make git unzip zip curl clang lld llvm libplist-dev libplist++-dev libssl-dev pkg-config zlib1g-dev jq
+          sudo apt-get install -y build-essential make git unzip zip curl clang lld llvm libplist-dev libssl-dev pkg-config zlib1g-dev jq
           if ! command -v ld64.lld >/dev/null 2>&1; then
             sudo ln -sf "$(command -v ld.lld)" /usr/local/bin/ld64.lld
           fi
           python3 -m pip install --upgrade pip
           python3 -m pip install lief
           python3 -c "import lief; print('LIEF', lief.__version__)"
-          which clang ld64.lld || true
+          which clang lld ld64.lld || true
 
-      - name: Build ldid
+      - name: Install ldid
         run: |
+          set -x
+          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+          if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+            brew install ldid || true
+          fi
           if ! command -v ldid >/dev/null 2>&1; then
-            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
-            make -C /tmp/ldid -j"$(nproc)"
-            sudo cp /tmp/ldid/ldid /usr/local/bin/ldid
-            sudo chmod +x /usr/local/bin/ldid
+            curl -fsSL -o /tmp/ldid.zip "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64.zip" || true
+            if [ -s /tmp/ldid.zip ]; then
+              unzip -o /tmp/ldid.zip -d /usr/local/bin || true
+              sudo chmod +x /usr/local/bin/ldid || true
+            fi
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            git clone --depth 1 --recursive https://github.com/ProcursusTeam/ldid.git /tmp/ldid_src
+            make -C /tmp/ldid_src -j"$(nproc)" CXXFLAGS="-Wno-error" || true
+            sudo find /tmp/ldid_src -name ldid -type f -exec cp {} /usr/local/bin/ldid \;
+            sudo chmod +x /usr/local/bin/ldid || true
           fi
           ldid -h 2>&1 | head -n 3 || true
 
       - name: Install Theos
         run: |
+          set -x
           rm -rf "$HOME/theos"
           git clone --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
           mkdir -p "$HOME/theos/sdks"
@@ -60,14 +75,17 @@ jobs:
           fi
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
           echo "$HOME/theos/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
           ls -la "$HOME/theos/sdks" | tail -n 10 || true
 
       - name: Build tweak
         working-directory: ff_tweak
         run: |
+          set -x
           export THEOS="$HOME/theos"
-          export PATH="$THEOS/bin:/usr/local/bin:$PATH"
-          make
+          export PATH="/usr/local/bin:$HOME/theos/bin:$PATH"
+          which clang ldid ld64.lld || true
+          make package 2>&1 | tee build.log
 
       - name: Locate dylib
         run: |
@@ -78,6 +96,7 @@ jobs:
           if [ -z "$DY" ]; then
             echo "ERROR: FFNheTam.dylib not found"
             find ff_tweak -maxdepth 4 -type f
+            tail -n 80 ff_tweak/build.log || true
             exit 1
           fi
           cp "$DY" ./FFNheTam.dylib

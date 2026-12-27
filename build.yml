@@ -1,0 +1,60 @@
+name: Build FF Nhe Tam IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: 'Direct URL to DECRYPTED Free Fire IPA'
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Cache Theos
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-v1
+
+      - name: Install Theos
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        run: git clone --recursive --depth 1 https://github.com/theos/theos.git ~/theos
+
+      - name: Install LIEF
+        run: pip3 install --user lief
+
+      - name: Build tweak
+        working-directory: ff_tweak
+        run: |
+          export THEOS=$HOME/theos
+          export PATH=$THEOS/bin:$PATH
+          make package
+
+      - name: Locate dylib
+        run: |
+          DY=$(find ff_tweak -name 'FFNheTam.dylib' -type f | head -1)
+          [ -n "$DY" ] || { echo "dylib not built"; exit 1; }
+          cp "$DY" ./FFNheTam.dylib
+          ls -la FFNheTam.dylib
+
+      - name: Download IPA
+        run: curl -L --fail -o FreeFire.ipa "${{ inputs.ipa_url }}"
+
+      - name: Inject
+        run: bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FreeFire_nhetam_ipa
+          path: FreeFire_mod.ipa
+          retention-days: 7

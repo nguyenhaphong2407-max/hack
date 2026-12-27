@@ -19,75 +19,38 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.11
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Linux dependencies
+      - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            make git unzip zip curl \
-            clang lld llvm \
-            libplist-dev libssl-dev pkg-config \
-            libtapi-dev zlib1g-dev
-          which clang lld ld64.lld || true
-
-      - name: Symlink ld64.lld
-        run: |
+          sudo apt-get install -y build-essential make git unzip zip curl clang lld llvm libplist-dev libplist++-dev libssl-dev pkg-config zlib1g-dev jq
           if ! command -v ld64.lld >/dev/null 2>&1; then
-            if command -v lld >/dev/null 2>&1; then
-              sudo ln -sf "$(command -v lld)" /usr/local/bin/ld64.lld
-            fi
+            sudo ln -sf "$(command -v ld.lld)" /usr/local/bin/ld64.lld
           fi
-          which ld64.lld || true
-          ld64.lld --version || true
-
-      - name: Install LIEF
-        run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install lief
           python3 -c "import lief; print('LIEF', lief.__version__)"
+          which clang ld64.lld || true
 
-      - name: Install ldid
+      - name: Build ldid
         run: |
-          mkdir -p "$HOME/.local/bin"
-          set +e
-          LDID_URL=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
-            "https://api.github.com/repos/ProcursusTeam/ldid/releases/latest" | \
-            python3 -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-    for a in d.get('assets', []):
-        n = a['name'].lower()
-        if 'linux' in n and ('x86_64' in n or 'amd64' in n) and 'arm' not in n:
-            print(a['browser_download_url'])
-            break
-except Exception:
-    pass
-")
-          set -e
-          if [ -n "$LDID_URL" ]; then
-            curl -fsSL -o "$HOME/.local/bin/ldid" "$LDID_URL"
-            chmod +x "$HOME/.local/bin/ldid"
-          fi
-          if [ ! -x "$HOME/.local/bin/ldid" ]; then
+          if ! command -v ldid >/dev/null 2>&1; then
             git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
             make -C /tmp/ldid -j"$(nproc)"
-            cp /tmp/ldid/ldid "$HOME/.local/bin/ldid"
-            chmod +x "$HOME/.local/bin/ldid"
+            sudo cp /tmp/ldid/ldid /usr/local/bin/ldid
+            sudo chmod +x /usr/local/bin/ldid
           fi
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/ldid" 2>&1 | head -n 3 || true
+          ldid -h 2>&1 | head -n 3 || true
 
-      - name: Install Theos + SDKs
+      - name: Install Theos
         run: |
           rm -rf "$HOME/theos"
           git clone --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
@@ -97,22 +60,14 @@ except Exception:
           fi
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
           echo "$HOME/theos/bin" >> "$GITHUB_PATH"
-          ls -la "$HOME/theos/sdks" | tail -n 10
+          ls -la "$HOME/theos/sdks" | tail -n 10 || true
 
       - name: Build tweak
         working-directory: ff_tweak
         run: |
-          set -x
-          export THEOS="${THEOS:-$HOME/theos}"
-          export PATH="$THEOS/bin:$PATH"
-          echo "THEOS=$THEOS"
-          ls -la
-          which clang || true
-          which ld64.lld || true
-          which ldid || true
-          ls "$THEOS/sdks" | head -n 20 || true
-          make package 2>&1 | tee build.log
-          tail -n 80 build.log
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:/usr/local/bin:$PATH"
+          make
 
       - name: Locate dylib
         run: |
@@ -123,7 +78,6 @@ except Exception:
           if [ -z "$DY" ]; then
             echo "ERROR: FFNheTam.dylib not found"
             find ff_tweak -maxdepth 4 -type f
-            if [ -f ff_tweak/build.log ]; then tail -n 120 ff_tweak/build.log; fi
             exit 1
           fi
           cp "$DY" ./FFNheTam.dylib
@@ -139,77 +93,33 @@ except Exception:
       - name: Resolve IPA URL
         id: resolve
         env:
-          TOKEN: ${{ github.token }}
           INPUT_URL: ${{ github.event.inputs.ipa_url }}
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_ASSETS: ${{ toJson(github.event.release.assets) }}
-          REPO: ${{ github.repository }}
         run: |
-          python3 - <<'PY'
-          import json, os, urllib.request
-
-          url = (os.environ.get("INPUT_URL") or "").strip()
-          raw_assets = os.environ.get("RELEASE_ASSETS", "")
-          assets = []
-          if raw_assets and raw_assets != "null":
-              try:
-                  assets = json.loads(raw_assets) or []
-              except Exception:
-                  assets = []
-
-          if not url and os.environ.get("EVENT_NAME") == "release":
-              for a in assets:
-                  if a.get("name", "").lower().endswith(".ipa"):
-                      url = a.get("browser_download_url", "")
-                      break
-
-          if not url:
-              req = urllib.request.Request(
-                  f"https://api.github.com/repos/{os.environ['REPO']}/releases",
-                  headers={
-                      "Authorization": f"Bearer {os.environ['TOKEN']}",
-                      "Accept": "application/vnd.github+json",
-                      "User-Agent": "gh-actions",
-                  },
-              )
-              try:
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      releases = json.loads(r.read().decode())
-                  for rel in releases:
-                      for a in rel.get("assets", []):
-                          if a.get("name", "").lower().endswith(".ipa"):
-                              url = a.get("browser_download_url", "")
-                              break
-                      if url:
-                          break
-              except Exception as e:
-                  print("GitHub API error:", e)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"url={url}\n")
-          if url:
-              print("[ok] IPA URL:", url)
-          else:
-              print("[warn] Khong co IPA trong Releases hoac ipa_url -> chi build dylib.")
-          PY
+          URL="$INPUT_URL"
+          if [ -z "$URL" ]; then
+            URL=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/releases" | jq -r '[.[].assets[] | select(.name | ascii_downcase | endswith(".ipa"))][0].browser_download_url // empty')
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "[ok] IPA URL: $URL"
+          if [ -z "$URL" ]; then
+            echo "[warn] Khong co IPA trong Releases hoac ipa_url -> chi build dylib."
+          fi
 
       - name: Download IPA
         if: steps.resolve.outputs.url != ''
-        env:
-          IPA_URL: ${{ steps.resolve.outputs.url }}
         run: |
-          if [[ "$IPA_URL" == https://github.com/* ]]; then
-            curl -L --fail --retry 3 -H "Authorization: Bearer ${{ github.token }}" -o FreeFire.ipa "$IPA_URL"
+          URL="${{ steps.resolve.outputs.url }}"
+          if [[ "$URL" == https://github.com/* ]]; then
+            curl -L --fail --retry 3 -H "Authorization: Bearer ${{ github.token }}" -o FreeFire.ipa "$URL"
           else
-            curl -L --fail --retry 3 -o FreeFire.ipa "$IPA_URL"
+            curl -L --fail --retry 3 -o FreeFire.ipa "$URL"
           fi
           ls -la FreeFire.ipa
-          file FreeFire.ipa
 
       - name: Inject dylib + sign
         if: steps.resolve.outputs.url != ''
         run: |
-          chmod +x ff_tweak/inject_ipa.sh
+          export PATH="/usr/local/bin:$HOME/theos/bin:$PATH"
           bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
 
       - name: Verify IPA

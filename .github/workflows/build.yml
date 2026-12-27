@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: 'Direct URL to DECRYPTED Free Fire IPA (de trong = tu lay .ipa tu Release moi nhat)'
+        description: 'Direct URL to DECRYPTED Free Fire IPA (de trong = tu lay tu Release)'
         required: false
         default: ''
         type: string
@@ -24,26 +24,48 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Theos (Linux toolchain + SDKs)
+      - name: Setup Theos + Toolchain
         uses: Randomblock1/theos-action@v1
-        with:
-          theos-dir: ${{ github.workspace }}/theos
 
-      - name: Expose Theos toolchain
+      - name: Detect Theos Dir & Clone SDKs
         run: |
-          echo "${{ github.workspace }}/theos/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
-          echo "THEOS=${{ github.workspace }}/theos" >> "$GITHUB_ENV"
-          ls -la "${{ github.workspace }}/theos/toolchain/linux/iphone/bin" | head -n 20 || true
-          which ldid || true
-          which clang || true
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs jq
+          git lfs install || true
 
-      - name: Build tweak
+          if [ -d "$HOME/theos/makefiles" ]; then
+            THEOS_DIR="$HOME/theos"
+          elif [ -d "$GITHUB_WORKSPACE/theos/makefiles" ]; then
+            THEOS_DIR="$GITHUB_WORKSPACE/theos"
+          else
+            git clone --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
+            THEOS_DIR="$HOME/theos"
+          fi
+
+          echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
+
+          if [ ! -d "$THEOS_DIR/sdks" ] || [ -z "$(ls -A "$THEOS_DIR/sdks" 2>/dev/null)" ]; then
+            rm -rf "$THEOS_DIR/sdks"
+            git clone --depth 1 https://github.com/theos/sdks.git "$THEOS_DIR/sdks"
+          fi
+
+          echo "$THEOS_DIR/bin" >> "$GITHUB_PATH"
+          if [ -d "$THEOS_DIR/toolchain/linux/iphone/bin" ]; then
+            echo "$THEOS_DIR/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
+          fi
+
+          echo "Using THEOS=$THEOS_DIR"
+          ls -la "$THEOS_DIR/sdks" | tail -n 10
+
+      - name: Build Tweak
         working-directory: ff_tweak
         run: |
-          export THEOS="${THEOS:-$GITHUB_WORKSPACE/theos}"
-          make package
+          export THEOS="${THEOS:-$HOME/theos}"
+          export PATH="$THEOS/bin:$THEOS/toolchain/linux/iphone/bin:$PATH"
+          make clean || true
+          make
 
-      - name: Locate dylib
+      - name: Locate Dylib
         run: |
           DY=$(find ff_tweak -name 'FFNheTam.dylib' -type f | head -1)
           if [ -z "$DY" ]; then
@@ -57,7 +79,7 @@ jobs:
           cp "$DY" ./FFNheTam.dylib
           ls -la FFNheTam.dylib
 
-      - name: Upload dylib artifact
+      - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FFNheTam_dylib
@@ -75,9 +97,6 @@ jobs:
           fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "[ok] IPA URL: $URL"
-          if [ -z "$URL" ]; then
-            echo "[warn] Khong co IPA trong Releases hoac ipa_url -> chi build dylib."
-          fi
 
       - name: Setup Python + LIEF
         if: steps.resolve.outputs.url != ''
@@ -102,21 +121,15 @@ jobs:
             curl -L --fail --retry 3 -o FreeFire.ipa "$IPA_URL"
           fi
           ls -la FreeFire.ipa
-          file FreeFire.ipa
 
-      - name: Inject dylib + sign
+      - name: Inject Dylib + Sign
         if: steps.resolve.outputs.url != ''
         run: |
-          export PATH="$GITHUB_WORKSPACE/theos/toolchain/linux/iphone/bin:$PATH"
+          export PATH="$HOME/theos/toolchain/linux/iphone/bin:$HOME/theos/bin:$PATH"
+          chmod +x ff_tweak/inject_ipa.sh
           bash ff_tweak/inject_ipa.sh FreeFire.ipa FFNheTam.dylib FreeFire_mod.ipa
 
-      - name: Verify IPA
-        if: steps.resolve.outputs.url != ''
-        run: |
-          ls -la FreeFire_mod.ipa
-          unzip -l FreeFire_mod.ipa | grep -E "FFNheTam|FreeFire\.app/FreeFire" || true
-
-      - name: Upload IPA artifact
+      - name: Upload IPA Artifact
         if: steps.resolve.outputs.url != ''
         uses: actions/upload-artifact@v4
         with:
